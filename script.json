@@ -1,6 +1,6 @@
 {
   "name": "Notion-Gym",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Leichtgewichtiger Gym- & Bike-Intervall-Tracker mit Notion-Backend und Offline-Zwischenspeicher",
   "icon": "dumbbell.fill",
   "color": "#4D74FF",

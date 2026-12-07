@@ -29,6 +29,7 @@ import {
   discoverParentPageId,
   extractNotionId,
   fetchGymPlanAndHistory,
+  findExistingGymDatabases,
   flushPendingOutbox,
   getCachedPlan,
   getDbConfig,
@@ -447,8 +448,22 @@ function SetupConnectionView({
       return
     }
     setErrMsg(null)
-    setBusyMsg("Suche Notion-Zielseite …")
+    setBusyMsg("Prüfe, ob Datenbanken in Notion bereits existieren …")
     try {
+      const existing = await findExistingGymDatabases(cleanToken)
+      if (existing) {
+        saveToken(cleanToken)
+        saveDbConfig(existing)
+        setBusyMsg(null)
+        await onCompleted(cleanToken, existing)
+        await Dialog.alert({
+          title: "Vorhandene Datenbanken verbunden ✓",
+          message: "„Trainingsplan“ & „Satz-Protokoll“ wurden in Notion gefunden und direkt verbunden (nichts doppelt angelegt).",
+        })
+        return
+      }
+
+      setBusyMsg("Keine vorhandenen Gym-Tabellen gefunden – suche Notion-Zielseite …")
       let targetPageId = pageInput.trim() ? extractNotionId(pageInput) : null
       if (!targetPageId) {
         targetPageId = await discoverParentPageId(cleanToken)
@@ -509,7 +524,7 @@ function SetupConnectionView({
               1. Notion-Token & Auto-Setup
             </Text>
             <Text font={12} foregroundStyle="#6E7480">
-              Legt einmalig „Trainingsplan“ & „Satz-Protokoll“ komplett vorbefüllt mit deinem Tag A & Tag B direkt in Notion an. Ab danach pflegst du deinen Plan nur noch in Notion.
+              Prüft zuerst automatisch, ob „Trainingsplan“ & „Satz-Protokoll“ schon in Notion existieren, und verbindet sie. Nur falls sie noch fehlen, werden sie neu angelegt & vorbefüllt.
             </Text>
 
             <VStack
@@ -564,7 +579,7 @@ function SetupConnectionView({
                 <Spacer />
                 <Image systemName="wand.and.stars" font={14} foregroundStyle="#FFFFFF" />
                 <Text font={14} fontWeight="bold" foregroundStyle="#FFFFFF">
-                  {busyMsg ? "Wird in Notion angelegt …" : "Datenbanken in Notion anlegen & befüllen"}
+                  {busyMsg ? "Prüfe / richte ein …" : "Mit Notion verbinden (erkennt vorhandene DBs)"}
                 </Text>
                 <Spacer />
               </HStack>

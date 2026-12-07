@@ -144,6 +144,69 @@ async function queryAll(token: string, dataSourceId: string, body: Record<string
   return results
 }
 
+export async function findExistingGymDatabases(token: string): Promise<GymDbConfig | null> {
+  try {
+    const search = await notionReq(token, "/search", "POST", {
+      filter: { property: "object", value: "data_source" },
+      sort: { direction: "descending", timestamp: "last_edited_time" },
+      page_size: 50,
+    })
+
+    const activeSources = (search?.results || []).filter(
+      (item: any) => item && !item.archived && !item.in_trash
+    )
+
+    const getTitle = (item: any): string =>
+      (item?.title || [])
+        .map((t: any) => t?.plain_text || "")
+        .join("")
+        .trim()
+        .toLowerCase()
+
+    const planCandidates = activeSources.filter((item: any) => {
+      const title = getTitle(item)
+      const props = item?.properties || {}
+      return (
+        title.includes("trainingsplan") ||
+        Boolean(props.Einheit && props.Pause_Sek && props.Runden)
+      )
+    })
+
+    const logCandidates = activeSources.filter((item: any) => {
+      const title = getTitle(item)
+      const props = item?.properties || {}
+      return (
+        title.includes("satz-protokoll") ||
+        Boolean(props.Satz_Nr && props.Gewicht_kg && props.Uebung)
+      )
+    })
+
+    if (planCandidates.length === 0 || logCandidates.length === 0) {
+      return null
+    }
+
+    // Prefer a pair where Satz-Protokoll's Uebung relation explicitly targets Trainingsplan
+    for (const plan of planCandidates) {
+      const linkedLog = logCandidates.find(
+        (log: any) => log?.properties?.Uebung?.relation?.data_source_id === plan.id
+      )
+      if (linkedLog) {
+        return {
+          planDataSourceId: plan.id,
+          logDataSourceId: linkedLog.id,
+        }
+      }
+    }
+
+    return {
+      planDataSourceId: planCandidates[0].id,
+      logDataSourceId: logCandidates[0].id,
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function discoverParentPageId(token: string): Promise<string | null> {
   try {
     const ds = await notionReq(token, `/data_sources/${HABITS_DATA_SOURCE_ID}`, "GET")
