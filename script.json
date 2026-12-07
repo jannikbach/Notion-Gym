@@ -1,0 +1,18 @@
+{
+  "name": "Notion-Gym",
+  "version": "1.0.0",
+  "description": "Leichtgewichtiger Gym- & Bike-Intervall-Tracker mit Notion-Backend und Offline-Zwischenspeicher",
+  "icon": "dumbbell.fill",
+  "color": "#4D74FF",
+  "entry": "index.tsx",
+  "runInApp": true,
+  "intentInputTypes": [],
+  "localizedNames": {
+    "de": "Notion-Gym",
+    "en": "Notion-Gym"
+  },
+  "localizedDescriptions": {
+    "de": "Dynamischer Trainings- & Intervall-Tracker aus Notion",
+    "en": "Dynamic workout and interval tracker powered by Notion"
+  }
+}
