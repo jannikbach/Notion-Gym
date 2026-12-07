@@ -42,7 +42,7 @@ export function parseGermanNumber(text: string): number {
   return Number.isFinite(val) && val >= 0 ? val : 0
 }
 
-function buildExerciseDraft(ex: PlanExercise, plan: LoadedGymPlan): DraftExerciseState {
+export function buildExerciseDraft(ex: PlanExercise, plan: LoadedGymPlan): DraftExerciseState {
   const prev = plan.historyByExercise[ex.id]
   const sets: DraftSet[] = []
 
@@ -90,8 +90,10 @@ export function createWorkoutDraft(unit: string, plan: LoadedGymPlan): ActiveWor
   const slug = unit.replace(/[^A-Za-z0-9]+/g, "")
   const sessionId = `${dayIso}-${slug}-${Date.now().toString(36).slice(-4)}`
 
+  const routineList = plan.exercisesByUnit[unit] || []
+  const exerciseOrderIds = routineList.map((ex) => ex.id)
   const exercises: Record<string, DraftExerciseState> = {}
-  for (const ex of plan.exercisesByUnit[unit] || []) {
+  for (const ex of routineList) {
     exercises[ex.id] = buildExerciseDraft(ex, plan)
   }
 
@@ -99,6 +101,7 @@ export function createWorkoutDraft(unit: string, plan: LoadedGymPlan): ActiveWor
     sessionId,
     unit,
     startedAtMs: Date.now(),
+    exerciseOrderIds,
     exercises,
     restTimer: null,
     bikeTimer: null,
@@ -108,30 +111,17 @@ export function createWorkoutDraft(unit: string, plan: LoadedGymPlan): ActiveWor
 }
 
 export function ensureDraftCoversPlan(draft: ActiveWorkoutDraft, plan: LoadedGymPlan): ActiveWorkoutDraft {
-  const list = plan.exercisesByUnit[draft.unit] || []
-  let changed = false
-  const nextExercises = { ...draft.exercises }
-
-  for (const ex of list) {
-    const existing = nextExercises[ex.id]
-    if (!existing) {
-      nextExercises[ex.id] = buildExerciseDraft(ex, plan)
-      changed = true
-    } else if ((ex.type === "Kraft" || ex.type === "Zeit") && existing.sets.length < ex.sets) {
-      const template = buildExerciseDraft(ex, plan)
-      const mergedSets = [...existing.sets]
-      for (let i = existing.sets.length; i < ex.sets; i++) {
-        mergedSets.push(template.sets[i])
-      }
-      nextExercises[ex.id] = { ...existing, sets: mergedSets }
-      changed = true
-    }
+  // Respect user's in-workout exercise/set edits; only backfill exerciseOrderIds for legacy drafts
+  if (Array.isArray(draft.exerciseOrderIds)) {
+    return draft
   }
-
-  if (!changed) return draft
-  const updated = { ...draft, exercises: nextExercises }
-  saveActiveDraft(updated)
-  return updated
+  const routineIds = (plan.exercisesByUnit[draft.unit] || []).map((e) => e.id)
+  const migrated: ActiveWorkoutDraft = {
+    ...draft,
+    exerciseOrderIds: routineIds,
+  }
+  saveActiveDraft(migrated)
+  return migrated
 }
 
 export function buildBikeSegments(ex: PlanExercise): BikeSegment[] {

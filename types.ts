@@ -6,6 +6,7 @@ export interface PlanExercise {
   unit: string
   order: number
   type: ExerciseType
+  active: boolean
   sets: number
   targetMin: number
   targetMax: number
@@ -43,10 +44,18 @@ export interface PreviousSessionSummary {
   hadPainWarning: boolean
 }
 
+export interface WeekWorkoutDay {
+  dayLabel: string
+  isToday: boolean
+  unitsDone: string[]
+}
+
 export interface LoadedGymPlan {
   units: string[]
   exercisesByUnit: Record<string, PlanExercise[]>
+  allExercises: PlanExercise[]
   historyByExercise: Record<string, PreviousSessionSummary>
+  thisWeekDays: WeekWorkoutDay[]
   fetchedAt: number
 }
 
@@ -99,6 +108,7 @@ export interface ActiveWorkoutDraft {
   sessionId: string
   unit: string
   startedAtMs: number
+  exerciseOrderIds: string[]
   exercises: Record<string, DraftExerciseState>
   restTimer: ActiveRestTimer | null
   bikeTimer: ActiveBikeTimerState | null

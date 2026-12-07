@@ -6,6 +6,7 @@ import {
   PendingWorkoutUpload,
   PlanExercise,
   PreviousSessionSummary,
+  WeekWorkoutDay,
 } from "./types"
 
 export const TOKEN_KEY = "notion.gym-tracker.token.v1"
@@ -18,6 +19,24 @@ export const HABITS_DATA_SOURCE_ID = "42eb04c0-d637-8139-992a-000bb06d8c4b"
 export const HABIT_LOG_DATA_SOURCE_ID = "42eb04c0-d637-8139-b1c6-000bdd4dc75e"
 
 const ZONE = "Europe/Berlin"
+const DAY_MS = 86400000
+const WEEK_DAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"] as const
+
+const fullDateFmt = new Intl.DateTimeFormat("de-DE", {
+  timeZone: ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+})
+
+function berlinDateKey(date: Date): number {
+  const parts = Object.fromEntries(fullDateFmt.formatToParts(date).map((x) => [x.type, x.value]))
+  return Date.UTC(+parts.year, +parts.month - 1, +parts.day)
+}
+
+export function shortUnitLabel(unit: string): string {
+  return unit.replace(/\s*\([^)]*\)\s*$/g, "").trim() || unit
+}
 
 const dateFmt = new Intl.DateTimeFormat("de-DE", {
   timeZone: ZONE,
@@ -538,11 +557,12 @@ function readText(prop: any): string {
 
 function parsePlanRow(row: any): PlanExercise | null {
   const p = row.properties || {}
-  if (p.Aktiv?.checkbox === false) return null
   const name = readText(p.Name)
   if (!name) return null
+  const active = p.Aktiv?.checkbox !== false
   const unit = p.Einheit?.select?.name || "Gym"
   const type = (p.Typ?.select?.name || "Kraft") as ExerciseType
+  if ((type as string) === "Steuerung" || unit === "Steuerung") return null
 
   return {
     id: row.id,
@@ -550,6 +570,7 @@ function parsePlanRow(row: any): PlanExercise | null {
     unit,
     order: typeof p.Reihenfolge?.number === "number" ? p.Reihenfolge.number : 99,
     type,
+    active,
     sets: typeof p.Saetze?.number === "number" && p.Saetze.number > 0 ? p.Saetze.number : 3,
     targetMin: typeof p.Ziel_Min?.number === "number" ? p.Ziel_Min.number : 8,
     targetMax: typeof p.Ziel_Max?.number === "number" ? p.Ziel_Max.number : 8,
@@ -580,15 +601,18 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
     ),
   ])
 
-  const parsed = planRows
+  const allExercises = planRows
     .filter((r) => !r.archived && !r.in_trash)
     .map(parsePlanRow)
     .filter((x): x is PlanExercise => x !== null)
 
+  const byId = new Map<string, PlanExercise>()
   const exercisesByUnit: Record<string, PlanExercise[]> = {}
   const units: string[] = []
 
-  for (const ex of parsed) {
+  for (const ex of allExercises) {
+    byId.set(ex.id, ex)
+    if (!ex.active) continue
     if (!exercisesByUnit[ex.unit]) {
       exercisesByUnit[ex.unit] = []
       units.push(ex.unit)
@@ -599,6 +623,12 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
   for (const u of units) {
     exercisesByUnit[u].sort((a, b) => a.order - b.order)
   }
+
+  const now = new Date()
+  const todayUtc = berlinDateKey(now)
+  const todayWeekdayIdx = (new Date(todayUtc).getUTCDay() + 6) % 7
+  const weekStartUtc = todayUtc - todayWeekdayIdx * DAY_MS
+  const weekUnitsPerDay: string[][] = Array.from({ length: 7 }, () => [])
 
   interface RawSessionBucket {
     sessionKey: string
@@ -619,10 +649,26 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
     if (r.archived || r.in_trash) continue
     const p = r.properties || {}
     const relId: string | undefined = p.Uebung?.relation?.[0]?.id
-    if (!relId) continue
     const dateStr: string = p.Datum?.date?.start || r.created_time
     const dt = new Date(dateStr)
     const ts = dt.getTime()
+
+    // Track which workout unit was completed on each day of the current week (Mo..So)
+    const dayIdx = Math.round((berlinDateKey(dt) - weekStartUtc) / DAY_MS)
+    if (dayIdx >= 0 && dayIdx < 7) {
+      const entryTitle = readText(p.Eintrag)
+      const rawUnit = entryTitle.includes(" · ")
+        ? entryTitle.split(" · ")[0]
+        : relId && byId.has(relId)
+          ? byId.get(relId)!.unit
+          : ""
+      const label = shortUnitLabel(rawUnit)
+      if (label && !weekUnitsPerDay[dayIdx].includes(label)) {
+        weekUnitsPerDay[dayIdx].push(label)
+      }
+    }
+
+    if (!relId) continue
     const sessionKey = readText(p.Session_ID) || dateStr.slice(0, 10)
     const setNumber = typeof p.Satz_Nr?.number === "number" ? p.Satz_Nr.number : 1
     const weightKg = typeof p.Gewicht_kg?.number === "number" ? p.Gewicht_kg.number : 0
@@ -650,43 +696,49 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
 
   const historyByExercise: Record<string, PreviousSessionSummary> = {}
 
-  for (const u of units) {
-    for (const ex of exercisesByUnit[u]) {
-      const buckets = sessionsByExercise.get(ex.id)
-      if (!buckets || buckets.length === 0) continue
-      buckets.sort((a, b) => b.ts - a.ts)
-      for (const b of buckets) {
-        b.sets.sort((a, c) => a.setNumber - c.setNumber)
-      }
+  for (const ex of allExercises) {
+    const buckets = sessionsByExercise.get(ex.id)
+    if (!buckets || buckets.length === 0) continue
+    buckets.sort((a, b) => b.ts - a.ts)
+    for (const b of buckets) {
+      b.sets.sort((a, c) => a.setNumber - c.setNumber)
+    }
 
-      const latest = buckets[0]
-      const sessionQualifies = (b: RawSessionBucket) =>
-        b.sets.length >= ex.sets &&
-        b.sets.every((s) => s.value >= ex.targetMax && s.cleanPainFree)
+    const latest = buckets[0]
+    const sessionQualifies = (b: RawSessionBucket) =>
+      b.sets.length >= ex.sets &&
+      b.sets.every((s) => s.value >= ex.targetMax && s.cleanPainFree)
 
-      let readyToIncrease = false
-      if (ex.type === "Kraft") {
-        if (ex.backProtection2Wk) {
-          readyToIncrease = buckets.length >= 2 && sessionQualifies(buckets[0]) && sessionQualifies(buckets[1])
-        } else {
-          readyToIncrease = sessionQualifies(buckets[0])
-        }
-      }
-
-      const hadPainWarning = latest.sets.some((s) => !s.cleanPainFree)
-      historyByExercise[ex.id] = {
-        dateLabel: latest.dateLabel,
-        sets: latest.sets,
-        readyToIncrease,
-        hadPainWarning,
+    let readyToIncrease = false
+    if (ex.type === "Kraft") {
+      if (ex.backProtection2Wk) {
+        readyToIncrease = buckets.length >= 2 && sessionQualifies(buckets[0]) && sessionQualifies(buckets[1])
+      } else {
+        readyToIncrease = sessionQualifies(buckets[0])
       }
     }
+
+    const hadPainWarning = latest.sets.some((s) => !s.cleanPainFree)
+    historyByExercise[ex.id] = {
+      dateLabel: latest.dateLabel,
+      sets: latest.sets,
+      readyToIncrease,
+      hadPainWarning,
+    }
   }
+
+  const thisWeekDays: WeekWorkoutDay[] = WEEK_DAYS.map((dayLabel, idx) => ({
+    dayLabel,
+    isToday: idx === todayWeekdayIdx,
+    unitsDone: weekUnitsPerDay[idx],
+  }))
 
   const result: LoadedGymPlan = {
     units,
     exercisesByUnit,
+    allExercises,
     historyByExercise,
+    thisWeekDays,
     fetchedAt: Date.now(),
   }
 
@@ -782,10 +834,8 @@ export async function flushPendingOutbox(
 
   const namesById: Record<string, string> = {}
   if (plan) {
-    for (const u of plan.units) {
-      for (const ex of plan.exercisesByUnit[u] || []) {
-        namesById[ex.id] = ex.name
-      }
+    for (const ex of plan.allExercises || []) {
+      namesById[ex.id] = ex.name
     }
   }
 

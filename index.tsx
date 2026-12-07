@@ -39,9 +39,10 @@ import {
   saveDbConfig,
   saveOutbox,
   saveToken,
+  shortUnitLabel,
   uploadWorkoutSession,
 } from "./notion"
-import { ActiveWorkoutDraft, LoadedGymPlan } from "./types"
+import { ActiveWorkoutDraft, LoadedGymPlan, PlanExercise, WeekWorkoutDay } from "./types"
 import { WorkoutView } from "./workout_view"
 
 function GymAppRoot() {
@@ -134,8 +135,18 @@ function GymAppRoot() {
           setInWorkoutScreen(false)
         }}
         onFinishWorkout={async (finalDraft) => {
-          const unitExercises = plan.exercisesByUnit[finalDraft.unit] || []
-          const payload = buildUploadFromDraft(finalDraft, unitExercises)
+          const allPool: PlanExercise[] =
+            plan.allExercises && plan.allExercises.length > 0
+              ? plan.allExercises
+              : Object.values(plan.exercisesByUnit).flat()
+          const poolById = new Map<string, PlanExercise>(allPool.map((e) => [e.id, e]))
+          const orderIds = Array.isArray(finalDraft.exerciseOrderIds)
+            ? finalDraft.exerciseOrderIds
+            : (plan.exercisesByUnit[finalDraft.unit] || []).map((e) => e.id)
+          const activeExercises = orderIds
+            .map((id) => poolById.get(id))
+            .filter((x): x is PlanExercise => Boolean(x))
+          const payload = buildUploadFromDraft(finalDraft, activeExercises)
 
           if (payload.entries.length === 0) {
             const confirmEmpty = await Dialog.confirm({
@@ -153,10 +164,8 @@ function GymAppRoot() {
 
           setFinishing(true)
           const namesById: Record<string, string> = {}
-          for (const u of plan.units) {
-            for (const ex of plan.exercisesByUnit[u] || []) {
-              namesById[ex.id] = ex.name
-            }
+          for (const ex of allPool) {
+            namesById[ex.id] = ex.name
           }
 
           try {
@@ -333,7 +342,7 @@ function GymAppRoot() {
               </HStack>
             ) : null}
 
-            {/* Dynamic Units from Notion */}
+            {/* Dynamic Units & Weekly Overview from Notion */}
             {!plan ? (
               <VStack spacing={8} padding={24} frame={{ maxWidth: "infinity", alignment: "center" }}>
                 <Text font={14} foregroundStyle="#6E7480">
@@ -341,10 +350,13 @@ function GymAppRoot() {
                 </Text>
               </VStack>
             ) : (
-              <VStack spacing={12} alignment="leading">
-                <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480" kerning={0.5}>
-                  EINHEIT STARTEN
-                </Text>
+              <VStack spacing={14} alignment="leading">
+                <WeekOverviewCard plan={plan} activeDraft={activeDraft} />
+
+                <VStack spacing={12} alignment="leading">
+                  <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480" kerning={0.5}>
+                    EINHEIT STARTEN
+                  </Text>
 
                 {plan.units.map((unit) => {
                   const list = plan.exercisesByUnit[unit] || []
@@ -410,12 +422,157 @@ function GymAppRoot() {
                     </Button>
                   )
                 })}
+                </VStack>
               </VStack>
             )}
           </VStack>
         </ScrollView>
       </VStack>
     </NavigationStack>
+  )
+}
+
+function buildWeekDaysWithFallback(plan: LoadedGymPlan): WeekWorkoutDay[] {
+  if (Array.isArray(plan.thisWeekDays) && plan.thisWeekDays.length === 7) {
+    return plan.thisWeekDays
+  }
+  const labels = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+  const jsDay = new Date().getDay()
+  const todayIdx = (jsDay + 6) % 7
+  return labels.map((dayLabel, idx) => ({
+    dayLabel,
+    isToday: idx === todayIdx,
+    unitsDone: [],
+  }))
+}
+
+function WeekOverviewCard({
+  plan,
+  activeDraft,
+}: {
+  plan: LoadedGymPlan
+  activeDraft: ActiveWorkoutDraft | null
+}) {
+  const baseDays = buildWeekDaysWithFallback(plan)
+  const todayPrefix = new Date().toISOString().slice(0, 10)
+  const pendingTodayUnits = getOutbox()
+    .filter((item) => item.finishedAtIso.startsWith(todayPrefix))
+    .map((item) => shortUnitLabel(item.unit))
+    .filter((x) => x.length > 0)
+
+  const days = baseDays.map((d) => {
+    if (!d.isToday || pendingTodayUnits.length === 0) return d
+    const merged = [...d.unitsDone]
+    for (const u of pendingTodayUnits) {
+      if (!merged.includes(u)) merged.push(u)
+    }
+    return { ...d, unitsDone: merged }
+  })
+
+  const trainedDays = days.filter((d) => d.unitsDone.length > 0).length
+  const activeUnitShort = activeDraft ? shortUnitLabel(activeDraft.unit) : ""
+
+  return (
+    <VStack
+      spacing={10}
+      alignment="leading"
+      padding={14}
+      frame={{ maxWidth: "infinity", alignment: "leading" }}
+      background={<RoundedRectangle fill="#FFFFFF" cornerRadius={18} />}
+    >
+      <HStack alignment="center">
+        <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480" kerning={0.5}>
+          DIESE WOCHE
+        </Text>
+        <Spacer />
+        <Text
+          font={11}
+          fontWeight="bold"
+          foregroundStyle={trainedDays > 0 ? "#2E9A62" : "#8E95A2"}
+        >
+          {trainedDays === 1 ? "1 Trainingstag" : `${trainedDays} Trainingstage`}
+        </Text>
+      </HStack>
+
+      <HStack spacing={5} alignment="top" frame={{ maxWidth: "infinity" }}>
+        {days.map((day) => {
+          const showActivePill =
+            day.isToday && day.unitsDone.length === 0 && activeUnitShort.length > 0
+
+          return (
+            <VStack spacing={5} alignment="center" frame={{ maxWidth: "infinity" }}>
+              <Text
+                font={11}
+                fontWeight={day.isToday ? "bold" : "medium"}
+                foregroundStyle={day.isToday ? "#3B63F5" : "#8E95A2"}
+              >
+                {day.dayLabel}
+              </Text>
+
+              {day.unitsDone.length > 0 ? (
+                <VStack spacing={3} alignment="center" frame={{ maxWidth: "infinity" }}>
+                  {day.unitsDone.map((uLabel) => (
+                    <VStack
+                      alignment="center"
+                      frame={{ maxWidth: "infinity", minHeight: 30 }}
+                      background={<RoundedRectangle fill="#DEF3E7" cornerRadius={9} />}
+                    >
+                      <Text
+                        font={10}
+                        fontWeight="bold"
+                        foregroundStyle="#2E9A62"
+                        lineLimit={1}
+                        minScaleFactor={0.65}
+                        padding={{ horizontal: 3, vertical: 6 }}
+                      >
+                        {uLabel}
+                      </Text>
+                    </VStack>
+                  ))}
+                </VStack>
+              ) : showActivePill ? (
+                <VStack
+                  alignment="center"
+                  frame={{ maxWidth: "infinity", minHeight: 30 }}
+                  background={<RoundedRectangle fill="#FDF1D2" cornerRadius={9} />}
+                >
+                  <Text
+                    font={10}
+                    fontWeight="bold"
+                    foregroundStyle="#D1921B"
+                    lineLimit={1}
+                    minScaleFactor={0.65}
+                    padding={{ horizontal: 3, vertical: 6 }}
+                  >
+                    {activeUnitShort}
+                  </Text>
+                </VStack>
+              ) : (
+                <VStack
+                  alignment="center"
+                  frame={{ maxWidth: "infinity", minHeight: 30 }}
+                  background={
+                    <RoundedRectangle
+                      fill={day.isToday ? "#EEF2FF" : "#F3F5FA"}
+                      cornerRadius={9}
+                    />
+                  }
+                >
+                  <Text
+                    font={12}
+                    fontWeight="semibold"
+                    foregroundStyle={day.isToday ? "#7B96F8" : "#C4CAD6"}
+                    padding={{ vertical: 6 }}
+                  >
+                    ·
+                  </Text>
+                </VStack>
+              )}
+            </VStack>
+          )
+        })}
+      </HStack>
+    </VStack>
   )
 }
 

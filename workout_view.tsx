@@ -15,12 +15,14 @@ import {
 import { BikeTimerView } from "./bike_timer_view"
 import {
   buildBikeSegments,
+  buildExerciseDraft,
   createBikeTimerState,
   formatClockSec,
   formatNum,
   parseGermanNumber,
   saveActiveDraft,
 } from "./draft"
+import { shortUnitLabel } from "./notion"
 import {
   ActiveBikeTimerState,
   ActiveWorkoutDraft,
@@ -116,7 +118,18 @@ export function WorkoutView({
     }
   }, [nowMs, holdTimer])
 
-  const exercises = plan.exercisesByUnit[draft.unit] || []
+  const allPool: PlanExercise[] =
+    plan.allExercises && plan.allExercises.length > 0
+      ? plan.allExercises
+      : Object.values(plan.exercisesByUnit).flat()
+  const poolById = new Map<string, PlanExercise>(allPool.map((e) => [e.id, e]))
+  const orderIds: string[] = Array.isArray(draft.exerciseOrderIds)
+    ? draft.exerciseOrderIds
+    : (plan.exercisesByUnit[draft.unit] || []).map((e) => e.id)
+  const exercises: PlanExercise[] = orderIds
+    .map((id) => poolById.get(id))
+    .filter((x): x is PlanExercise => Boolean(x))
+  const addableExercises = allPool.filter((e) => !orderIds.includes(e.id))
 
   // If full-screen Bike Timer is open, render it directly
   if (bikeOpenForId) {
@@ -228,6 +241,119 @@ export function WorkoutView({
         return { ...s, [field]: formatNum(nextNum) }
       }),
     }))
+  }
+
+  function addSetToExercise(ex: PlanExercise) {
+    const curr = draft.exercises[ex.id]
+    if (!curr) return
+    HapticFeedback.selection()
+    const nextNum = curr.sets.length + 1
+    const lastSet = curr.sets[curr.sets.length - 1]
+    const prev = plan.historyByExercise[ex.id]
+    const prevSet = prev?.sets.find((ps) => ps.setNumber === nextNum)
+
+    const weightText =
+      ex.type === "Zeit"
+        ? "0"
+        : lastSet
+          ? lastSet.weightText
+          : prevSet
+            ? formatNum(prevSet.weightKg)
+            : "0"
+    const valueText = prevSet
+      ? String(Math.round(prevSet.value))
+      : lastSet
+        ? lastSet.valueText
+        : String(ex.targetMax || ex.targetMin || 8)
+
+    updateExerciseState(ex.id, (p) => ({
+      ...p,
+      sets: [
+        ...p.sets,
+        {
+          setNumber: nextNum,
+          weightText,
+          valueText,
+          completed: false,
+          cleanPainFree: true,
+        },
+      ],
+    }))
+  }
+
+  async function removeLastSetFromExercise(ex: PlanExercise) {
+    const curr = draft.exercises[ex.id]
+    if (!curr || curr.sets.length <= 1) return
+    const lastSet = curr.sets[curr.sets.length - 1]
+    if (lastSet?.completed) {
+      const ok = await Dialog.confirm({
+        title: `Satz ${lastSet.setNumber} löschen?`,
+        message: "Dieser Satz ist bereits als erledigt markiert.",
+        confirmLabel: "Löschen",
+        cancelLabel: "Behalten",
+      })
+      if (!ok) return
+    }
+    HapticFeedback.selection()
+    if (holdTimer && holdTimer.exerciseId === ex.id && holdTimer.setIndex === curr.sets.length - 1) {
+      setHoldTimer(null)
+    }
+    updateExerciseState(ex.id, (p) => ({
+      ...p,
+      sets: p.sets.slice(0, -1),
+    }))
+  }
+
+  async function removeExerciseForToday(ex: PlanExercise) {
+    const curr = draft.exercises[ex.id]
+    const hasProgress = Boolean(
+      curr && (curr.cardioDone || curr.sets.some((s) => s.completed))
+    )
+    if (hasProgress) {
+      const ok = await Dialog.confirm({
+        title: "Übung für heute entfernen?",
+        message: `Bei „${ex.name}“ sind schon Einträge abgehakt. Nur aus dem heutigen Training ausblenden?`,
+        confirmLabel: "Entfernen",
+        cancelLabel: "Behalten",
+      })
+      if (!ok) return
+    }
+    HapticFeedback.selection()
+    if (holdTimer?.exerciseId === ex.id) setHoldTimer(null)
+    persist({
+      ...draft,
+      exerciseOrderIds: orderIds.filter((id) => id !== ex.id),
+      bikeTimer: draft.bikeTimer?.exerciseId === ex.id ? null : draft.bikeTimer,
+    })
+  }
+
+  async function promptAddExerciseForToday() {
+    if (addableExercises.length === 0) {
+      await Dialog.alert({
+        title: "Alle Übungen bereits aktiv",
+        message: "Alle Übungen aus deiner Notion-Tabelle sind bereits im heutigen Training enthalten. Lege in Notion weitere (z. B. mit Aktiv = nein als Backup) an, um sie hier spontan auswählen zu können.",
+      })
+      return
+    }
+    const choice = await Dialog.actionSheet({
+      title: "Übung für heute hinzufügen",
+      message: "Aus deinem Notion-Trainingsplan wählen (ändert nicht deine Vorlage)",
+      actions: addableExercises.map((e) => ({
+        label: e.active ? `${e.name} · ${shortUnitLabel(e.unit)}` : `${e.name} · Backup`,
+      })),
+    })
+    if (choice == null || choice < 0 || choice >= addableExercises.length) return
+    const picked = addableExercises[choice]
+    HapticFeedback.mediumImpact()
+    const nextExState = draft.exercises[picked.id] || buildExerciseDraft(picked, plan)
+    persist({
+      ...draft,
+      exerciseOrderIds: [...orderIds, picked.id],
+      exercises: {
+        ...draft.exercises,
+        [picked.id]: nextExState,
+      },
+    })
   }
 
   // Count completed items for top summary
@@ -383,6 +509,7 @@ export function WorkoutView({
                     persist({ ...draft, bikeTimer: createBikeTimerState(ex) })
                     setBikeOpenForId(ex.id)
                   }}
+                  onRemove={() => void removeExerciseForToday(ex)}
                 />
               )
             }
@@ -405,6 +532,7 @@ export function WorkoutView({
                     HapticFeedback.mediumImpact()
                     updateExerciseState(ex.id, (p) => ({ ...p, cardioDone: !p.cardioDone }))
                   }}
+                  onRemove={() => void removeExerciseForToday(ex)}
                 />
               )
             }
@@ -447,9 +575,35 @@ export function WorkoutView({
                     })
                   }
                 }}
+                onAddSet={() => addSetToExercise(ex)}
+                onRemoveLastSet={() => void removeLastSetFromExercise(ex)}
+                onRemoveExercise={() => void removeExerciseForToday(ex)}
               />
             )
           })}
+
+          {/* Add Exercise From Notion Pool Button */}
+          <Button
+            buttonStyle="borderless"
+            action={() => {
+              void promptAddExerciseForToday()
+            }}
+          >
+            <HStack
+              spacing={6}
+              alignment="center"
+              padding={{ vertical: 13 }}
+              frame={{ maxWidth: "infinity" }}
+              background={<RoundedRectangle fill="#E8EEFF" cornerRadius={14} />}
+            >
+              <Spacer />
+              <Image systemName="plus.circle.fill" font={15} foregroundStyle="#3B63F5" />
+              <Text font={14} fontWeight="bold" foregroundStyle="#3B63F5">
+                Übung für heute hinzufügen
+              </Text>
+              <Spacer />
+            </HStack>
+          </Button>
 
           {/* Finish & Discard Actions */}
           <VStack spacing={10} padding={{ top: 8 }}>
@@ -510,11 +664,13 @@ function WarmupCard({
   checked,
   onToggle,
   onOpenTimer,
+  onRemove,
 }: {
   ex: PlanExercise
   checked: boolean
   onToggle: () => void
   onOpenTimer: () => void
+  onRemove: () => void
 }) {
   return (
     <VStack
@@ -524,7 +680,7 @@ function WarmupCard({
       frame={{ maxWidth: "infinity", alignment: "leading" }}
       background={<RoundedRectangle fill={checked ? "#EEF9F3" : "#FFFFFF"} cornerRadius={16} />}
     >
-      <HStack alignment="center">
+      <HStack alignment="center" spacing={6}>
         <Text
           font={11}
           fontWeight="bold"
@@ -561,6 +717,14 @@ function WarmupCard({
             {checked ? "Erledigt ✓" : "Abhaken"}
           </Text>
         </Button>
+        <Button buttonStyle="borderless" action={onRemove}>
+          <Image
+            systemName="xmark"
+            font={11}
+            foregroundStyle="#9AA3B2"
+            frame={{ width: 22, height: 22, alignment: "center" }}
+          />
+        </Button>
       </HStack>
 
       <Text font={14} fontWeight="bold" foregroundStyle="#1F2328">
@@ -583,6 +747,7 @@ function CardioBlockCard({
   hasRunningState,
   onOpenBikeTimer,
   onToggleDone,
+  onRemove,
 }: {
   ex: PlanExercise
   state: DraftExerciseState
@@ -590,6 +755,7 @@ function CardioBlockCard({
   hasRunningState: boolean
   onOpenBikeTimer: () => void
   onToggleDone: () => void
+  onRemove: () => void
 }) {
   const segs = buildBikeSegments(ex)
   const totalSec = segs.reduce((acc, s) => acc + s.durationSec, 0)
@@ -608,7 +774,7 @@ function CardioBlockCard({
       frame={{ maxWidth: "infinity", alignment: "leading" }}
       background={<RoundedRectangle fill={state.cardioDone ? "#EEF9F3" : "#FFFFFF"} cornerRadius={16} />}
     >
-      <HStack alignment="center">
+      <HStack alignment="center" spacing={6}>
         <Text
           font={10}
           fontWeight="bold"
@@ -622,6 +788,14 @@ function CardioBlockCard({
         <Text font={12} fontWeight="semibold" foregroundStyle="#6E7480" monospacedDigit>
           {`Gesamt ${formatClockSec(totalSec)}`}
         </Text>
+        <Button buttonStyle="borderless" action={onRemove}>
+          <Image
+            systemName="xmark"
+            font={11}
+            foregroundStyle="#9AA3B2"
+            frame={{ width: 22, height: 22, alignment: "center" }}
+          />
+        </Button>
       </HStack>
 
       <Text font={15} fontWeight="bold" foregroundStyle="#1F2328">
@@ -693,6 +867,9 @@ function StrengthOrTimeCard({
   onToggleClean,
   onToggleSet,
   onStartHold,
+  onAddSet,
+  onRemoveLastSet,
+  onRemoveExercise,
 }: {
   ex: PlanExercise
   state: DraftExerciseState
@@ -704,12 +881,16 @@ function StrengthOrTimeCard({
   onToggleClean: (setIdx: number) => void
   onToggleSet: (setIdx: number) => void
   onStartHold: (setIdx: number, durationSec: number) => void
+  onAddSet: () => void
+  onRemoveLastSet: () => void
+  onRemoveExercise: () => void
 }) {
   const isTime = ex.type === "Zeit"
+  const activeSetCount = state.sets.length
   const rangeText =
     ex.targetMin === ex.targetMax
-      ? `${ex.sets} × ${ex.targetMax}${isTime ? "s" : ""}`
-      : `${ex.sets} × ${ex.targetMin}–${ex.targetMax}${isTime ? "s" : ""}`
+      ? `${activeSetCount} × ${ex.targetMax}${isTime ? "s" : ""}`
+      : `${activeSetCount} × ${ex.targetMin}–${ex.targetMax}${isTime ? "s" : ""}`
   const restLabel = ex.restSec >= 60 ? `${formatClockSec(ex.restSec)} Pause` : `${ex.restSec}s Pause`
   const anyCurrentPainFlag = state.sets.some((s) => !s.cleanPainFree)
 
@@ -739,6 +920,14 @@ function StrengthOrTimeCard({
               ↑ Steigerung bereit
             </Text>
           ) : null}
+          <Button buttonStyle="borderless" action={onRemoveExercise}>
+            <Image
+              systemName="xmark"
+              font={11}
+              foregroundStyle="#9AA3B2"
+              frame={{ width: 22, height: 22, alignment: "center" }}
+            />
+          </Button>
         </HStack>
 
         <HStack spacing={8} alignment="center">
@@ -962,6 +1151,41 @@ function StrengthOrTimeCard({
           )
         })}
       </VStack>
+
+      {/* Add / Remove Set Controls */}
+      <HStack spacing={8} alignment="center">
+        <Button buttonStyle="borderless" action={onAddSet}>
+          <HStack
+            spacing={4}
+            alignment="center"
+            padding={{ horizontal: 11, vertical: 6 }}
+            background={<Capsule fill="#F1F3F8" />}
+          >
+            <Image systemName="plus" font={10} foregroundStyle="#3B63F5" />
+            <Text font={11} fontWeight="semibold" foregroundStyle="#3B63F5">
+              Satz
+            </Text>
+          </HStack>
+        </Button>
+
+        {state.sets.length > 1 ? (
+          <Button buttonStyle="borderless" action={onRemoveLastSet}>
+            <HStack
+              spacing={4}
+              alignment="center"
+              padding={{ horizontal: 11, vertical: 6 }}
+              background={<Capsule fill="#F1F3F8" />}
+            >
+              <Image systemName="minus" font={10} foregroundStyle="#6E7480" />
+              <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480">
+                Letzter Satz
+              </Text>
+            </HStack>
+          </Button>
+        ) : null}
+
+        <Spacer />
+      </HStack>
 
       {anyCurrentPainFlag || prev?.hadPainWarning ? (
         <HStack
