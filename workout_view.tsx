@@ -304,6 +304,23 @@ export function WorkoutView({
     }))
   }
 
+  function moveExerciseForToday(fromIdx: number, delta: -1 | 1) {
+    const visibleIds = exercises.map((e) => e.id)
+    const toIdx = fromIdx + delta
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= visibleIds.length || toIdx >= visibleIds.length) {
+      return
+    }
+    HapticFeedback.selection()
+    const nextIds = [...visibleIds]
+    const tmp = nextIds[fromIdx]
+    nextIds[fromIdx] = nextIds[toIdx]
+    nextIds[toIdx] = tmp
+    persist({
+      ...draft,
+      exerciseOrderIds: nextIds,
+    })
+  }
+
   async function removeExerciseForToday(ex: PlanExercise) {
     const curr = draft.exercises[ex.id]
     const hasProgress = Boolean(
@@ -491,16 +508,22 @@ export function WorkoutView({
       {/* Scrollable Exercise Cards */}
       <ScrollView>
         <VStack spacing={12} padding={{ horizontal: 14, top: 12, bottom: 28 }}>
-          {exercises.map((ex) => {
+          {exercises.map((ex, exIdx) => {
             const st = draft.exercises[ex.id]
             const prev = plan.historyByExercise[ex.id]
             if (!st) return null
+            const canMoveUp = exIdx > 0
+            const canMoveDown = exIdx < exercises.length - 1
 
             if (ex.type === "Warm-up") {
               return (
                 <WarmupCard
                   ex={ex}
                   checked={st.warmupChecked}
+                  canMoveUp={canMoveUp}
+                  canMoveDown={canMoveDown}
+                  onMoveUp={() => moveExerciseForToday(exIdx, -1)}
+                  onMoveDown={() => moveExerciseForToday(exIdx, 1)}
                   onToggle={() => {
                     HapticFeedback.selection()
                     updateExerciseState(ex.id, (p) => ({ ...p, warmupChecked: !p.warmupChecked }))
@@ -521,6 +544,10 @@ export function WorkoutView({
                   state={st}
                   prev={prev}
                   hasRunningState={draft.bikeTimer?.exerciseId === ex.id}
+                  canMoveUp={canMoveUp}
+                  canMoveDown={canMoveDown}
+                  onMoveUp={() => moveExerciseForToday(exIdx, -1)}
+                  onMoveDown={() => moveExerciseForToday(exIdx, 1)}
                   onOpenBikeTimer={() => {
                     HapticFeedback.mediumImpact()
                     if (!draft.bikeTimer || draft.bikeTimer.exerciseId !== ex.id) {
@@ -544,6 +571,10 @@ export function WorkoutView({
                 prev={prev}
                 holdTimer={holdTimer}
                 nowMs={nowMs}
+                canMoveUp={canMoveUp}
+                canMoveDown={canMoveDown}
+                onMoveUp={() => moveExerciseForToday(exIdx, -1)}
+                onMoveDown={() => moveExerciseForToday(exIdx, 1)}
                 onChangeSetField={(setIdx, field, val) => {
                   updateExerciseState(ex.id, (p) => ({
                     ...p,
@@ -659,15 +690,81 @@ export function WorkoutView({
   )
 }
 
+function CardHeaderActions({
+  canMoveUp,
+  canMoveDown,
+  onMoveUp,
+  onMoveDown,
+  onRemove,
+}: {
+  canMoveUp: boolean
+  canMoveDown: boolean
+  onMoveUp: () => void
+  onMoveDown: () => void
+  onRemove: () => void
+}) {
+  return (
+    <HStack
+      spacing={2}
+      alignment="center"
+      padding={{ horizontal: 4, vertical: 2 }}
+      background={<Capsule fill="#F3F5FA" />}
+    >
+      <Button
+        buttonStyle="borderless"
+        action={() => {
+          if (canMoveUp) onMoveUp()
+        }}
+      >
+        <Image
+          systemName="chevron.up"
+          font={11}
+          foregroundStyle={canMoveUp ? "#5A6270" : "#CDD2DC"}
+          frame={{ width: 22, height: 22, alignment: "center" }}
+        />
+      </Button>
+      <Button
+        buttonStyle="borderless"
+        action={() => {
+          if (canMoveDown) onMoveDown()
+        }}
+      >
+        <Image
+          systemName="chevron.down"
+          font={11}
+          foregroundStyle={canMoveDown ? "#5A6270" : "#CDD2DC"}
+          frame={{ width: 22, height: 22, alignment: "center" }}
+        />
+      </Button>
+      <Button buttonStyle="borderless" action={onRemove}>
+        <Image
+          systemName="xmark"
+          font={10}
+          foregroundStyle="#9AA3B2"
+          frame={{ width: 22, height: 22, alignment: "center" }}
+        />
+      </Button>
+    </HStack>
+  )
+}
+
 function WarmupCard({
   ex,
   checked,
+  canMoveUp,
+  canMoveDown,
+  onMoveUp,
+  onMoveDown,
   onToggle,
   onOpenTimer,
   onRemove,
 }: {
   ex: PlanExercise
   checked: boolean
+  canMoveUp: boolean
+  canMoveDown: boolean
+  onMoveUp: () => void
+  onMoveDown: () => void
   onToggle: () => void
   onOpenTimer: () => void
   onRemove: () => void
@@ -689,6 +786,20 @@ function WarmupCard({
           background={<Capsule fill="#FDF1D2" />}
         >
           WARM-UP
+        </Text>
+        <Spacer />
+        <CardHeaderActions
+          canMoveUp={canMoveUp}
+          canMoveDown={canMoveDown}
+          onMoveUp={onMoveUp}
+          onMoveDown={onMoveDown}
+          onRemove={onRemove}
+        />
+      </HStack>
+
+      <HStack alignment="center" spacing={6}>
+        <Text font={14} fontWeight="bold" foregroundStyle="#1F2328" lineLimit={2}>
+          {ex.name}
         </Text>
         <Spacer />
         {ex.warmupSec > 0 ? (
@@ -717,19 +828,7 @@ function WarmupCard({
             {checked ? "Erledigt ✓" : "Abhaken"}
           </Text>
         </Button>
-        <Button buttonStyle="borderless" action={onRemove}>
-          <Image
-            systemName="xmark"
-            font={11}
-            foregroundStyle="#9AA3B2"
-            frame={{ width: 22, height: 22, alignment: "center" }}
-          />
-        </Button>
       </HStack>
-
-      <Text font={14} fontWeight="bold" foregroundStyle="#1F2328">
-        {ex.name}
-      </Text>
 
       {ex.hint ? (
         <Text font={12} foregroundStyle="#6E7480" lineLimit={4}>
@@ -745,6 +844,10 @@ function CardioBlockCard({
   state,
   prev,
   hasRunningState,
+  canMoveUp,
+  canMoveDown,
+  onMoveUp,
+  onMoveDown,
   onOpenBikeTimer,
   onToggleDone,
   onRemove,
@@ -753,6 +856,10 @@ function CardioBlockCard({
   state: DraftExerciseState
   prev: PreviousSessionSummary | undefined
   hasRunningState: boolean
+  canMoveUp: boolean
+  canMoveDown: boolean
+  onMoveUp: () => void
+  onMoveDown: () => void
   onOpenBikeTimer: () => void
   onToggleDone: () => void
   onRemove: () => void
@@ -788,14 +895,13 @@ function CardioBlockCard({
         <Text font={12} fontWeight="semibold" foregroundStyle="#6E7480" monospacedDigit>
           {`Gesamt ${formatClockSec(totalSec)}`}
         </Text>
-        <Button buttonStyle="borderless" action={onRemove}>
-          <Image
-            systemName="xmark"
-            font={11}
-            foregroundStyle="#9AA3B2"
-            frame={{ width: 22, height: 22, alignment: "center" }}
-          />
-        </Button>
+        <CardHeaderActions
+          canMoveUp={canMoveUp}
+          canMoveDown={canMoveDown}
+          onMoveUp={onMoveUp}
+          onMoveDown={onMoveDown}
+          onRemove={onRemove}
+        />
       </HStack>
 
       <Text font={15} fontWeight="bold" foregroundStyle="#1F2328">
@@ -862,6 +968,10 @@ function StrengthOrTimeCard({
   prev,
   holdTimer,
   nowMs,
+  canMoveUp,
+  canMoveDown,
+  onMoveUp,
+  onMoveDown,
   onChangeSetField,
   onNudge,
   onToggleClean,
@@ -876,6 +986,10 @@ function StrengthOrTimeCard({
   prev: PreviousSessionSummary | undefined
   holdTimer: ActiveHoldTimer | null
   nowMs: number
+  canMoveUp: boolean
+  canMoveDown: boolean
+  onMoveUp: () => void
+  onMoveDown: () => void
   onChangeSetField: (setIdx: number, field: "weightText" | "valueText", val: string) => void
   onNudge: (setIdx: number, field: "weightText" | "valueText", step: number) => void
   onToggleClean: (setIdx: number) => void
@@ -903,48 +1017,25 @@ function StrengthOrTimeCard({
       background={<RoundedRectangle fill="#FFFFFF" cornerRadius={16} />}
     >
       {/* Title & Badges */}
-      <VStack spacing={4} alignment="leading">
+      <VStack spacing={5} alignment="leading">
         <HStack alignment="center" spacing={6}>
           <Text font={15} fontWeight="bold" foregroundStyle="#1F2328" lineLimit={2}>
             {ex.name}
           </Text>
           <Spacer />
-          {prev?.readyToIncrease ? (
-            <Text
-              font={10}
-              fontWeight="bold"
-              foregroundStyle="#2E9A62"
-              padding={{ horizontal: 8, vertical: 3 }}
-              background={<Capsule fill="#DEF3E7" />}
-            >
-              ↑ Steigerung bereit
-            </Text>
-          ) : null}
-          <Button buttonStyle="borderless" action={onRemoveExercise}>
-            <Image
-              systemName="xmark"
-              font={11}
-              foregroundStyle="#9AA3B2"
-              frame={{ width: 22, height: 22, alignment: "center" }}
-            />
-          </Button>
+          <CardHeaderActions
+            canMoveUp={canMoveUp}
+            canMoveDown={canMoveDown}
+            onMoveUp={onMoveUp}
+            onMoveDown={onMoveDown}
+            onRemove={onRemoveExercise}
+          />
         </HStack>
 
         <HStack spacing={8} alignment="center">
           <Text font={12} fontWeight="semibold" foregroundStyle="#4D74FF">
             {`${rangeText} · ${restLabel}`}
           </Text>
-          {ex.backProtection2Wk ? (
-            <Text
-              font={10}
-              fontWeight="semibold"
-              foregroundStyle="#D1921B"
-              padding={{ horizontal: 7, vertical: 2 }}
-              background={<Capsule fill="#FDF1D2" />}
-            >
-              2-Wo. Rückenschutz
-            </Text>
-          ) : null}
           <Spacer />
           {prev ? (
             <Text font={11} foregroundStyle="#8E95A2">
@@ -952,6 +1043,33 @@ function StrengthOrTimeCard({
             </Text>
           ) : null}
         </HStack>
+
+        {prev?.readyToIncrease || ex.backProtection2Wk ? (
+          <HStack spacing={6} alignment="center">
+            {prev?.readyToIncrease ? (
+              <Text
+                font={10}
+                fontWeight="bold"
+                foregroundStyle="#2E9A62"
+                padding={{ horizontal: 8, vertical: 3 }}
+                background={<Capsule fill="#DEF3E7" />}
+              >
+                ↑ Steigerung bereit
+              </Text>
+            ) : null}
+            {ex.backProtection2Wk ? (
+              <Text
+                font={10}
+                fontWeight="semibold"
+                foregroundStyle="#D1921B"
+                padding={{ horizontal: 7, vertical: 3 }}
+                background={<Capsule fill="#FDF1D2" />}
+              >
+                2-Wo. Rückenschutz
+              </Text>
+            ) : null}
+          </HStack>
+        ) : null}
 
         {ex.hint ? (
           <Text font={11} foregroundStyle="#6E7480" lineLimit={3}>
