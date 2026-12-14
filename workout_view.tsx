@@ -3,20 +3,24 @@ import {
   Capsule,
   HStack,
   Image,
+  NavigationStack,
   RoundedRectangle,
   ScrollView,
   Spacer,
   Text,
   TextField,
   useEffect,
+  useKeyboardVisible,
   useState,
   VStack,
 } from "scripting"
+import { isAudioFeedbackEnabled, playGymAudioCue, setAudioFeedbackEnabled } from "./audio"
 import { BikeTimerView } from "./bike_timer_view"
 import {
   buildBikeSegments,
   buildExerciseDraft,
   createBikeTimerState,
+  ensureDraftCoversPlan,
   formatClockSec,
   formatNum,
   parseGermanNumber,
@@ -41,6 +45,14 @@ interface ActiveHoldTimer {
   exerciseName: string
 }
 
+function dismissKeyboard(): void {
+  try {
+    Keyboard.hide()
+  } catch {
+    // ignore if already hidden
+  }
+}
+
 export function WorkoutView({
   initialDraft,
   plan,
@@ -62,14 +74,43 @@ export function WorkoutView({
   )
   const [holdTimer, setHoldTimer] = useState<ActiveHoldTimer | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [audioEnabled, setAudioEnabledState] = useState<boolean>(() => isAudioFeedbackEnabled())
+  const keyboardVisible = useKeyboardVisible()
 
   function persist(next: ActiveWorkoutDraft) {
     setDraft(next)
     saveActiveDraft(next)
   }
 
-  // Tick timer whenever a rest timer, hold timer, or elapsed minute updates
+  function toggleAudioFeedback() {
+    const next = !audioEnabled
+    HapticFeedback.selection()
+    setAudioFeedbackEnabled(next)
+    setAudioEnabledState(next)
+    if (next) {
+      void playGymAudioCue("rest_end", true)
+    }
+  }
+
+  // Backfill untouched "0" default weights if fresh Notion history arrives while workout is open
+  useEffect(() => {
+    const upgraded = ensureDraftCoversPlan(draft, plan)
+    if (upgraded !== draft) {
+      setDraft(upgraded)
+    }
+  }, [plan.fetchedAt])
+
+  // Keep iPhone screen awake while an active rest break or timed hold is counting down
+  // so iOS Auto-Lock does not freeze the timer before the break-over audio signal fires
   const hasActiveCountdown = Boolean(draft.restTimer || holdTimer)
+  useEffect(() => {
+    Device.setWakeLockEnabled(hasActiveCountdown)
+    return () => {
+      Device.setWakeLockEnabled(false)
+    }
+  }, [hasActiveCountdown])
+
+  // Tick timer whenever a rest timer, hold timer, or elapsed minute updates
   useEffect(() => {
     const intervalMs = hasActiveCountdown ? 250 : 15000
     const id = setInterval(() => {
@@ -83,15 +124,21 @@ export function WorkoutView({
     if (!draft.restTimer) return
     if (nowMs >= draft.restTimer.endAtMs) {
       HapticFeedback.notificationSuccess()
+      if (audioEnabled) {
+        void playGymAudioCue("rest_end")
+      }
       persist({ ...draft, restTimer: null })
     }
-  }, [nowMs, draft.restTimer])
+  }, [nowMs, draft.restTimer, audioEnabled])
 
   // Check Time-Set Hold Timer completion (e.g., 40s Dead Bugs / Side Planks)
   useEffect(() => {
     if (!holdTimer) return
     if (nowMs >= holdTimer.endAtMs) {
       HapticFeedback.notificationSuccess()
+      if (audioEnabled) {
+        void playGymAudioCue("phase_change")
+      }
       const targetExState = draft.exercises[holdTimer.exerciseId]
       setHoldTimer(null)
       if (targetExState) {
@@ -161,6 +208,8 @@ export function WorkoutView({
         timerState={activeBikeState}
         previousLevelHint={prevLevel}
         levelText={exDraft?.cardioLevelText ?? ""}
+        audioEnabled={audioEnabled}
+        onToggleAudio={toggleAudioFeedback}
         onChangeLevel={(val) => {
           if (!exDraft) return
           persist({
@@ -211,6 +260,7 @@ export function WorkoutView({
   }
 
   function toggleSetCompleted(ex: PlanExercise, setIdx: number) {
+    dismissKeyboard()
     const curr = draft.exercises[ex.id]
     if (!curr) return
     const target = curr.sets[setIdx]
@@ -232,6 +282,7 @@ export function WorkoutView({
   }
 
   function nudgeSetValue(exId: string, setIdx: number, field: "weightText" | "valueText", step: number) {
+    dismissKeyboard()
     HapticFeedback.selection()
     updateExerciseState(exId, (prev) => ({
       ...prev,
@@ -392,44 +443,106 @@ export function WorkoutView({
   const restRemainingSec = draft.restTimer ? Math.max(0, Math.ceil((draft.restTimer.endAtMs - nowMs) / 1000)) : 0
 
   return (
-    <VStack
-      spacing={0}
-      frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "top" }}
-      background="#F5F6FA"
-    >
-      {/* Top Header */}
+    <NavigationStack>
       <VStack
-        spacing={8}
-        padding={{ top: 12, bottom: 10, leading: 16, trailing: 16 }}
-        background="#FFFFFF"
-      >
-        <HStack alignment="center">
-          <Button
-            buttonStyle="borderless"
-            action={() => {
-              onMinimizeBack(draft)
-            }}
-          >
-            <HStack spacing={4} alignment="center">
-              <Image systemName="chevron.left" font={14} foregroundStyle="#3B63F5" />
-              <Text font={14} fontWeight="medium" foregroundStyle="#3B63F5">
-                Übersicht
-              </Text>
+        spacing={0}
+        frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "top" }}
+        background="#F5F6FA"
+        navigationBarVisibility="hidden"
+        toolbar={{
+          keyboard: (
+            <HStack alignment="center" padding={{ horizontal: 4 }}>
+              <Spacer />
+              <Button
+                buttonStyle="borderless"
+                action={() => {
+                  HapticFeedback.selection()
+                  dismissKeyboard()
+                }}
+              >
+                <HStack
+                  spacing={5}
+                  alignment="center"
+                  padding={{ horizontal: 14, vertical: 6 }}
+                  background={<Capsule fill="#3B63F5" />}
+                >
+                  <Image systemName="return" font={12} foregroundStyle="#FFFFFF" />
+                  <Text font={13} fontWeight="bold" foregroundStyle="#FFFFFF">
+                    Fertig
+                  </Text>
+                </HStack>
+              </Button>
             </HStack>
-          </Button>
+          ),
+        }}
+      >
+        {/* Top Header */}
+        <VStack
+          spacing={8}
+          padding={{ top: 12, bottom: 10, leading: 16, trailing: 16 }}
+          background="#FFFFFF"
+        >
+          <HStack alignment="center" spacing={8}>
+            <Button
+              buttonStyle="borderless"
+              action={() => {
+                dismissKeyboard()
+                onMinimizeBack(draft)
+              }}
+            >
+              <HStack spacing={4} alignment="center">
+                <Image systemName="chevron.left" font={14} foregroundStyle="#3B63F5" />
+                <Text font={14} fontWeight="medium" foregroundStyle="#3B63F5">
+                  Übersicht
+                </Text>
+              </HStack>
+            </Button>
 
-          <Spacer />
+            <Spacer />
 
-          <Text font={15} fontWeight="bold" foregroundStyle="#1F2328" lineLimit={1}>
-            {draft.unit}
-          </Text>
+            <Text font={15} fontWeight="bold" foregroundStyle="#1F2328" lineLimit={1}>
+              {draft.unit}
+            </Text>
 
-          <Spacer />
+            <Spacer />
 
-          <Text font={12} fontWeight="semibold" foregroundStyle="#6E7480" monospacedDigit>
-            {`${elapsedMin} Min · ${doneItems}/${totalItems}`}
-          </Text>
-        </HStack>
+            {keyboardVisible ? (
+              <Button
+                buttonStyle="borderless"
+                action={() => {
+                  HapticFeedback.selection()
+                  dismissKeyboard()
+                }}
+              >
+                <HStack
+                  spacing={4}
+                  alignment="center"
+                  padding={{ horizontal: 10, vertical: 5 }}
+                  background={<Capsule fill="#3B63F5" />}
+                >
+                  <Image systemName="return" font={11} foregroundStyle="#FFFFFF" />
+                  <Text font={12} fontWeight="bold" foregroundStyle="#FFFFFF">
+                    Fertig
+                  </Text>
+                </HStack>
+              </Button>
+            ) : (
+              <HStack spacing={6} alignment="center">
+                <Text font={12} fontWeight="semibold" foregroundStyle="#6E7480" monospacedDigit>
+                  {`${elapsedMin}m · ${doneItems}/${totalItems}`}
+                </Text>
+                <Button buttonStyle="borderless" action={toggleAudioFeedback}>
+                  <Image
+                    systemName={audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill"}
+                    font={13}
+                    foregroundStyle={audioEnabled ? "#3B63F5" : "#9AA3B2"}
+                    frame={{ width: 26, height: 26, alignment: "center" }}
+                    background={<Capsule fill={audioEnabled ? "#E8EEFF" : "#F3F5FA"} />}
+                  />
+                </Button>
+              </HStack>
+            )}
+          </HStack>
 
         {/* Floating Rest Timer Bar */}
         {draft.restTimer && restRemainingSec > 0 ? (
@@ -506,7 +619,7 @@ export function WorkoutView({
       </VStack>
 
       {/* Scrollable Exercise Cards */}
-      <ScrollView>
+      <ScrollView scrollDismissesKeyboard="interactively">
         <VStack spacing={12} padding={{ horizontal: 14, top: 12, bottom: 28 }}>
           {exercises.map((ex, exIdx) => {
             const st = draft.exercises[ex.id]
@@ -686,7 +799,8 @@ export function WorkoutView({
           </VStack>
         </VStack>
       </ScrollView>
-    </VStack>
+      </VStack>
+    </NavigationStack>
   )
 }
 
@@ -1167,6 +1281,8 @@ function StrengthOrTimeCard({
                     value={s.weightText}
                     onChanged={(v) => onChangeSetField(idx, "weightText", v)}
                     keyboardType="decimalPad"
+                    submitLabel="done"
+                    onSubmit={dismissKeyboard}
                   />
                 </HStack>
               ) : null}
@@ -1222,6 +1338,8 @@ function StrengthOrTimeCard({
                       value={s.valueText}
                       onChanged={(v) => onChangeSetField(idx, "valueText", v)}
                       keyboardType="numberPad"
+                      submitLabel="done"
+                      onSubmit={dismissKeyboard}
                     />
                   </HStack>
                   <Button buttonStyle="borderless" action={() => onNudge(idx, "valueText", 1)}>

@@ -3,15 +3,18 @@ import {
   Capsule,
   HStack,
   Image,
+  NavigationStack,
   RoundedRectangle,
   Spacer,
   Text,
   TextField,
   useEffect,
+  useKeyboardVisible,
   useState,
   VStack,
   ZStack,
 } from "scripting"
+import { playGymAudioCue } from "./audio"
 import { formatClockSec } from "./draft"
 import { ActiveBikeTimerState, BikePhaseKind } from "./types"
 
@@ -69,10 +72,20 @@ const PHASE_PALETTES: Record<BikePhaseKind, PhasePalette> = {
   },
 }
 
+function dismissKeyboard(): void {
+  try {
+    Keyboard.hide()
+  } catch {
+    // ignore
+  }
+}
+
 export function BikeTimerView({
   timerState,
   previousLevelHint,
   levelText,
+  audioEnabled,
+  onToggleAudio,
   onChangeLevel,
   onUpdateTimer,
   onCompleteCardio,
@@ -81,6 +94,8 @@ export function BikeTimerView({
   timerState: ActiveBikeTimerState
   previousLevelHint: string | null
   levelText: string
+  audioEnabled: boolean
+  onToggleAudio: () => void
   onChangeLevel: (val: string) => void
   onUpdateTimer: (next: ActiveBikeTimerState | null) => void
   onCompleteCardio: (totalElapsedSec: number) => void
@@ -88,6 +103,7 @@ export function BikeTimerView({
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [lastCueKey, setLastCueKey] = useState("")
+  const keyboardVisible = useKeyboardVisible()
 
   // Keep iPhone screen awake while Bike Timer screen is open and running
   useEffect(() => {
@@ -144,12 +160,18 @@ export function BikeTimerView({
 
       if (nextIdx >= segments.length) {
         HapticFeedback.notificationSuccess()
+        if (audioEnabled) {
+          void playGymAudioCue("rest_end")
+        }
         const totalSec = segments.reduce((acc, s) => acc + s.durationSec, 0)
         onCompleteCardio(totalSec)
         return
       }
 
       HapticFeedback.heavyImpact()
+      if (audioEnabled) {
+        void playGymAudioCue("phase_change")
+      }
       const newEndMs = cursorEndMs + segments[nextIdx].durationSec * 1000
       onUpdateTimer({
         ...timerState,
@@ -224,47 +246,109 @@ export function BikeTimerView({
   }
 
   return (
-    <VStack
-      spacing={14}
-      padding={{ top: 16, bottom: 20, leading: 18, trailing: 18 }}
-      frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "top" }}
-      background={pal.screenBg}
-    >
-      {/* Top Bar */}
-      <HStack alignment="center">
-        <Button
-          buttonStyle="borderless"
-          action={() => {
-            HapticFeedback.selection()
-            onClose()
-          }}
-        >
-          <HStack
-            spacing={5}
-            alignment="center"
-            padding={{ horizontal: 12, vertical: 7 }}
-            background={<Capsule fill="#FFFFFF" />}
+    <NavigationStack>
+      <VStack
+        spacing={14}
+        padding={{ top: 16, bottom: 20, leading: 18, trailing: 18 }}
+        frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "top" }}
+        background={pal.screenBg}
+        navigationBarVisibility="hidden"
+        toolbar={{
+          keyboard: (
+            <HStack alignment="center" padding={{ horizontal: 4 }}>
+              <Spacer />
+              <Button
+                buttonStyle="borderless"
+                action={() => {
+                  HapticFeedback.selection()
+                  dismissKeyboard()
+                }}
+              >
+                <HStack
+                  spacing={5}
+                  alignment="center"
+                  padding={{ horizontal: 14, vertical: 6 }}
+                  background={<Capsule fill="#3B63F5" />}
+                >
+                  <Image systemName="return" font={12} foregroundStyle="#FFFFFF" />
+                  <Text font={13} fontWeight="bold" foregroundStyle="#FFFFFF">
+                    Fertig
+                  </Text>
+                </HStack>
+              </Button>
+            </HStack>
+          ),
+        }}
+      >
+        {/* Top Bar */}
+        <HStack alignment="center" spacing={8}>
+          <Button
+            buttonStyle="borderless"
+            action={() => {
+              dismissKeyboard()
+              HapticFeedback.selection()
+              onClose()
+            }}
           >
-            <Image systemName="chevron.down" font={12} foregroundStyle="#1F2328" />
-            <Text font={13} fontWeight="semibold" foregroundStyle="#1F2328">
-              Zurück
-            </Text>
-          </HStack>
-        </Button>
+            <HStack
+              spacing={5}
+              alignment="center"
+              padding={{ horizontal: 12, vertical: 7 }}
+              background={<Capsule fill="#FFFFFF" />}
+            >
+              <Image systemName="chevron.down" font={12} foregroundStyle="#1F2328" />
+              <Text font={13} fontWeight="semibold" foregroundStyle="#1F2328">
+                Zurück
+              </Text>
+            </HStack>
+          </Button>
 
-        <Spacer />
+          <Spacer />
 
-        <Text
-          font={12}
-          fontWeight="semibold"
-          foregroundStyle={pal.titleFg}
-          monospacedDigit
-          padding={{ horizontal: 12, vertical: 6 }}
-          background={<Capsule fill={pal.badgeBg} />}
-        >
-          {`Rest ${formatClockSec(totalRemainingSec)}`}
-        </Text>
-      </HStack>
+          {keyboardVisible ? (
+            <Button
+              buttonStyle="borderless"
+              action={() => {
+                HapticFeedback.selection()
+                dismissKeyboard()
+              }}
+            >
+              <HStack
+                spacing={4}
+                alignment="center"
+                padding={{ horizontal: 12, vertical: 6 }}
+                background={<Capsule fill="#3B63F5" />}
+              >
+                <Image systemName="return" font={11} foregroundStyle="#FFFFFF" />
+                <Text font={12} fontWeight="bold" foregroundStyle="#FFFFFF">
+                  Fertig
+                </Text>
+              </HStack>
+            </Button>
+          ) : (
+            <HStack spacing={8} alignment="center">
+              <Text
+                font={12}
+                fontWeight="semibold"
+                foregroundStyle={pal.titleFg}
+                monospacedDigit
+                padding={{ horizontal: 12, vertical: 6 }}
+                background={<Capsule fill={pal.badgeBg} />}
+              >
+                {`Rest ${formatClockSec(totalRemainingSec)}`}
+              </Text>
+              <Button buttonStyle="borderless" action={onToggleAudio}>
+                <Image
+                  systemName={audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill"}
+                  font={13}
+                  foregroundStyle={audioEnabled ? pal.accent : "#9AA3B2"}
+                  frame={{ width: 30, height: 30, alignment: "center" }}
+                  background={<Capsule fill="#FFFFFF" />}
+                />
+              </Button>
+            </HStack>
+          )}
+        </HStack>
 
       <Spacer />
 
@@ -379,6 +463,8 @@ export function BikeTimerView({
             value={levelText}
             onChanged={onChangeLevel}
             keyboardType="decimalPad"
+            submitLabel="done"
+            onSubmit={dismissKeyboard}
           />
         </HStack>
       </HStack>
@@ -483,6 +569,7 @@ export function BikeTimerView({
       </Button>
 
       <Spacer />
-    </VStack>
+      </VStack>
+    </NavigationStack>
   )
 }

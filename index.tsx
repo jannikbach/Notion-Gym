@@ -12,11 +12,13 @@ import {
   Spacer,
   Text,
   TextField,
+  Toggle,
   useEffect,
   useState,
   VStack,
   Widget,
 } from "scripting"
+import { isAudioFeedbackEnabled, playGymAudioCue, setAudioFeedbackEnabled } from "./audio"
 import {
   buildUploadFromDraft,
   createWorkoutDraft,
@@ -54,6 +56,7 @@ function GymAppRoot() {
   const [activeDraft, setActiveDraft] = useState<ActiveWorkoutDraft | null>(() => getActiveDraft())
   const [inWorkoutScreen, setInWorkoutScreen] = useState<boolean>(() => Boolean(getActiveDraft()))
   const [outboxCount, setOutboxCount] = useState<number>(() => getOutbox().length)
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(() => isAudioFeedbackEnabled())
 
   const [loadingMsg, setLoadingMsg] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -126,15 +129,18 @@ function GymAppRoot() {
         plan={plan}
         finishing={finishing}
         onMinimizeBack={(latestDraft) => {
+          setAudioEnabled(isAudioFeedbackEnabled())
           setActiveDraft(latestDraft)
           setInWorkoutScreen(false)
         }}
         onDiscardWorkout={() => {
+          setAudioEnabled(isAudioFeedbackEnabled())
           saveActiveDraft(null)
           setActiveDraft(null)
           setInWorkoutScreen(false)
         }}
         onFinishWorkout={async (finalDraft) => {
+          setAudioEnabled(isAudioFeedbackEnabled())
           const allPool: PlanExercise[] =
             plan.allExercises && plan.allExercises.length > 0
               ? plan.allExercises
@@ -422,6 +428,48 @@ function GymAppRoot() {
                     </Button>
                   )
                 })}
+                </VStack>
+
+                {/* Settings Card: Rest Timer Audio Feedback */}
+                <VStack spacing={8} alignment="leading">
+                  <Text font={11} fontWeight="semibold" foregroundStyle="#6E7480" kerning={0.5}>
+                    EINSTELLUNGEN
+                  </Text>
+
+                  <VStack
+                    padding={14}
+                    frame={{ maxWidth: "infinity", alignment: "leading" }}
+                    background={<RoundedRectangle fill="#FFFFFF" cornerRadius={18} />}
+                  >
+                    <Toggle
+                      value={audioEnabled}
+                      toggleStyle="switch"
+                      onChanged={(next) => {
+                        setAudioFeedbackEnabled(next)
+                        setAudioEnabled(next)
+                        if (next) {
+                          void playGymAudioCue("rest_end", true)
+                        }
+                      }}
+                    >
+                      <HStack spacing={10} alignment="center">
+                        <Image
+                          systemName={audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill"}
+                          font={16}
+                          foregroundStyle={audioEnabled ? "#3B63F5" : "#8E95A2"}
+                          frame={{ width: 24, alignment: "center" }}
+                        />
+                        <VStack alignment="leading" spacing={2}>
+                          <Text font={14} fontWeight="semibold" foregroundStyle="#1F2328">
+                            Audio-Signal nach Satzpause
+                          </Text>
+                          <Text font={11} foregroundStyle="#6E7480">
+                            Ton wenn Pause endet & nächster Satz startet (Musik läuft weiter)
+                          </Text>
+                        </VStack>
+                      </HStack>
+                    </Toggle>
+                  </VStack>
                 </VStack>
               </VStack>
             )}

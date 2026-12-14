@@ -111,17 +111,73 @@ export function createWorkoutDraft(unit: string, plan: LoadedGymPlan): ActiveWor
 }
 
 export function ensureDraftCoversPlan(draft: ActiveWorkoutDraft, plan: LoadedGymPlan): ActiveWorkoutDraft {
-  // Respect user's in-workout exercise/set edits; only backfill exerciseOrderIds for legacy drafts
-  if (Array.isArray(draft.exerciseOrderIds)) {
+  let changed = false
+  let exerciseOrderIds = draft.exerciseOrderIds
+  if (!Array.isArray(exerciseOrderIds)) {
+    exerciseOrderIds = (plan.exercisesByUnit[draft.unit] || []).map((e) => e.id)
+    changed = true
+  }
+
+  const allPool =
+    plan.allExercises && plan.allExercises.length > 0
+      ? plan.allExercises
+      : Object.values(plan.exercisesByUnit).flat()
+  const exById = new Map(allPool.map((e) => [e.id, e]))
+
+  // Backfill untouched "0" default weights/levels when fresh Notion history arrives after draft start
+  const nextExercises: Record<string, DraftExerciseState> = { ...draft.exercises }
+  for (const [exId, exState] of Object.entries(draft.exercises)) {
+    const prev = plan.historyByExercise[exId]
+    const planEx = exById.get(exId)
+    if (!prev || !planEx || prev.sets.length === 0) continue
+
+    if (
+      planEx.type === "Kraft" &&
+      !exState.sets.some((s) => s.completed) &&
+      exState.sets.every((s) => s.weightText === "0" || s.weightText.trim() === "")
+    ) {
+      let setUpdated = false
+      const updatedSets = exState.sets.map((s, idx) => {
+        const prevSet =
+          prev.sets.find((ps) => ps.setNumber === s.setNumber) ||
+          prev.sets[Math.min(idx, prev.sets.length - 1)]
+        if (!prevSet || prevSet.weightKg <= 0) return s
+        setUpdated = true
+        return {
+          ...s,
+          weightText: formatNum(prevSet.weightKg),
+          valueText: String(Math.round(prevSet.value)),
+        }
+      })
+      if (setUpdated) {
+        nextExercises[exId] = { ...exState, sets: updatedSets }
+        changed = true
+      }
+    } else if (
+      (planEx.type === "Intervall" || planEx.type === "Ausdauer") &&
+      !exState.cardioDone &&
+      exState.cardioLevelText.trim() === "" &&
+      prev.sets[0]?.weightKg > 0
+    ) {
+      nextExercises[exId] = {
+        ...exState,
+        cardioLevelText: formatNum(prev.sets[0].weightKg),
+      }
+      changed = true
+    }
+  }
+
+  if (!changed) {
     return draft
   }
-  const routineIds = (plan.exercisesByUnit[draft.unit] || []).map((e) => e.id)
-  const migrated: ActiveWorkoutDraft = {
+
+  const updated: ActiveWorkoutDraft = {
     ...draft,
-    exerciseOrderIds: routineIds,
+    exerciseOrderIds,
+    exercises: nextExercises,
   }
-  saveActiveDraft(migrated)
-  return migrated
+  saveActiveDraft(updated)
+  return updated
 }
 
 export function buildBikeSegments(ex: PlanExercise): BikeSegment[] {

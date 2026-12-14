@@ -142,21 +142,32 @@ async function notionReq(
   return data
 }
 
+async function queryPage(
+  token: string,
+  dataSourceId: string,
+  body: Record<string, any>,
+  cursor?: string | null
+): Promise<{ results: any[]; nextCursor: string | null }> {
+  const data = await notionReq(token, `/data_sources/${dataSourceId}/query`, "POST", {
+    page_size: 100,
+    ...body,
+    ...(cursor ? { start_cursor: cursor } : {}),
+  })
+  return {
+    results: Array.isArray(data.results) ? data.results : [],
+    nextCursor: data.has_more && data.next_cursor && data.next_cursor !== cursor ? data.next_cursor : null,
+  }
+}
+
 async function queryAll(token: string, dataSourceId: string, body: Record<string, any>, maxPages = 3): Promise<any[]> {
   const results: any[] = []
   let cursor: string | null = null
   let pageCount = 0
 
   do {
-    const data = await notionReq(token, `/data_sources/${dataSourceId}/query`, "POST", {
-      page_size: 100,
-      ...body,
-      ...(cursor ? { start_cursor: cursor } : {}),
-    })
-    if (Array.isArray(data.results)) {
-      results.push(...data.results)
-    }
-    cursor = data.has_more ? data.next_cursor : null
+    const page = await queryPage(token, dataSourceId, body, cursor)
+    results.push(...page.results)
+    cursor = page.nextCursor
     pageCount++
   } while (cursor && pageCount < maxPages)
 
@@ -585,20 +596,42 @@ function parsePlanRow(row: any): PlanExercise | null {
   }
 }
 
+function parseExerciseNameFromLogTitle(entryTitle: string): string {
+  // Format written by uploadWorkoutSession: "${unit} · ${exName} #${setNumber}"
+  const withoutSet = entryTitle.replace(/\s*#\d+\s*$/, "").trim()
+  const sepIdx = withoutSet.indexOf(" · ")
+  return (sepIdx >= 0 ? withoutSet.slice(sepIdx + 3) : withoutSet).trim().toLowerCase()
+}
+
 export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): Promise<LoadedGymPlan> {
-  const [planRows, logRows] = await Promise.all([
+  const logSortPrimary = {
+    sorts: [
+      { property: "Datum", direction: "descending" },
+      { timestamp: "created_time", direction: "descending" },
+    ],
+  }
+  const logSortFallback = {
+    sorts: [{ timestamp: "created_time", direction: "descending" }],
+  }
+
+  let effectiveLogQueryBody: Record<string, any> = logSortPrimary
+  const fetchFirstLogPage = async () => {
+    try {
+      return await queryPage(token, cfg.logDataSourceId, logSortPrimary, null)
+    } catch {
+      effectiveLogQueryBody = logSortFallback
+      return await queryPage(token, cfg.logDataSourceId, logSortFallback, null)
+    }
+  }
+
+  const [planRows, firstLogPage] = await Promise.all([
     queryAll(
       token,
       cfg.planDataSourceId,
       { sorts: [{ property: "Reihenfolge", direction: "ascending" }] },
       2
     ),
-    queryAll(
-      token,
-      cfg.logDataSourceId,
-      { sorts: [{ timestamp: "created_time", direction: "descending" }] },
-      2
-    ),
+    fetchFirstLogPage(),
   ])
 
   const allExercises = planRows
@@ -607,11 +640,16 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
     .filter((x): x is PlanExercise => x !== null)
 
   const byId = new Map<string, PlanExercise>()
+  const byNormName = new Map<string, PlanExercise>()
   const exercisesByUnit: Record<string, PlanExercise[]> = {}
   const units: string[] = []
 
   for (const ex of allExercises) {
     byId.set(ex.id, ex)
+    const normName = ex.name.trim().toLowerCase()
+    if (normName && (!byNormName.has(normName) || ex.active)) {
+      byNormName.set(normName, ex)
+    }
     if (!ex.active) continue
     if (!exercisesByUnit[ex.unit]) {
       exercisesByUnit[ex.unit] = []
@@ -622,6 +660,64 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
 
   for (const u of units) {
     exercisesByUnit[u].sort((a, b) => a.order - b.order)
+  }
+
+  const trackableExercises = allExercises.filter((ex) => ex.type !== "Warm-up")
+  const seenSessionsPerExercise = new Map<string, Set<string>>()
+
+  const resolveLogRowExerciseId = (r: any): string | undefined => {
+    const p = r.properties || {}
+    const rels: any[] = Array.isArray(p.Uebung?.relation) ? p.Uebung.relation : []
+    for (const rel of rels) {
+      if (typeof rel?.id === "string" && byId.has(rel.id)) {
+        return rel.id
+      }
+    }
+    const parsedName = parseExerciseNameFromLogTitle(readText(p.Eintrag))
+    if (parsedName && byNormName.has(parsedName)) {
+      return byNormName.get(parsedName)!.id
+    }
+    return typeof rels[0]?.id === "string" ? rels[0].id : undefined
+  }
+
+  const recordSeenRows = (rows: any[]) => {
+    for (const r of rows) {
+      if (r.archived || r.in_trash) continue
+      const exId = resolveLogRowExerciseId(r)
+      if (!exId) continue
+      const p = r.properties || {}
+      const dateStr: string = p.Datum?.date?.start || r.created_time || ""
+      const sessionKey = readText(p.Session_ID) || dateStr.slice(0, 10)
+      if (!sessionKey) continue
+      let set = seenSessionsPerExercise.get(exId)
+      if (!set) {
+        set = new Set<string>()
+        seenSessionsPerExercise.set(exId, set)
+      }
+      set.add(sessionKey)
+    }
+  }
+
+  const allExercisesCovered = () =>
+    trackableExercises.every((ex) => {
+      const neededSessions = ex.backProtection2Wk ? 2 : 1
+      return (seenSessionsPerExercise.get(ex.id)?.size ?? 0) >= neededSessions
+    })
+
+  // Paginate deep enough (up to 12 pages = 1,200 set rows / ~65 workouts) so exercises skipped
+  // for weeks or months still find their true last execution, stopping early once all are covered!
+  const logRows: any[] = [...firstLogPage.results]
+  recordSeenRows(firstLogPage.results)
+  let nextCursor = firstLogPage.nextCursor
+  let logPagesFetched = 1
+  const MAX_HISTORY_PAGES = 12
+
+  while (nextCursor && logPagesFetched < MAX_HISTORY_PAGES && !allExercisesCovered()) {
+    const page = await queryPage(token, cfg.logDataSourceId, effectiveLogQueryBody, nextCursor)
+    logRows.push(...page.results)
+    recordSeenRows(page.results)
+    nextCursor = page.nextCursor
+    logPagesFetched++
   }
 
   const now = new Date()
@@ -644,13 +740,60 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
   }
 
   const sessionsByExercise = new Map<string, RawSessionBucket[]>()
+  const syncedSessionIds = new Set<string>()
+
+  const pushSetToBucket = (
+    exId: string,
+    sessionKey: string,
+    ts: number,
+    dateLabel: string,
+    setEntry: {
+      setNumber: number
+      weightKg: number
+      value: number
+      cleanPainFree: boolean
+      note: string
+    }
+  ) => {
+    let list = sessionsByExercise.get(exId)
+    if (!list) {
+      list = []
+      sessionsByExercise.set(exId, list)
+    }
+    let bucket = list.find((b) => b.sessionKey === sessionKey)
+    if (!bucket) {
+      bucket = {
+        sessionKey,
+        ts,
+        dateLabel,
+        sets: [],
+      }
+      list.push(bucket)
+    } else if (ts > bucket.ts) {
+      bucket.ts = ts
+      bucket.dateLabel = dateLabel
+    }
+    bucket.sets.push(setEntry)
+  }
 
   for (const r of logRows) {
     if (r.archived || r.in_trash) continue
     const p = r.properties || {}
-    const relId: string | undefined = p.Uebung?.relation?.[0]?.id
-    const dateStr: string = p.Datum?.date?.start || r.created_time
-    const dt = new Date(dateStr)
+    const relId = resolveLogRowExerciseId(r)
+    const rawDatum: string | undefined = p.Datum?.date?.start
+    const createdStr: string = r.created_time
+    const baseDateStr = rawDatum || createdStr
+    let dt = new Date(baseDateStr)
+    if (Number.isNaN(dt.getTime())) {
+      dt = new Date(createdStr)
+    }
+    // If Datum was edited to a date-only string ("YYYY-MM-DD"), preserve exact time if created that same day
+    if (rawDatum && rawDatum.length === 10 && createdStr) {
+      const createdDt = new Date(createdStr)
+      if (!Number.isNaN(createdDt.getTime()) && berlinDateKey(createdDt) === berlinDateKey(dt)) {
+        dt = createdDt
+      }
+    }
     const ts = dt.getTime()
 
     // Track which workout unit was completed on each day of the current week (Mo..So)
@@ -669,29 +812,41 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
     }
 
     if (!relId) continue
-    const sessionKey = readText(p.Session_ID) || dateStr.slice(0, 10)
+    const explicitSessionId = readText(p.Session_ID)
+    if (explicitSessionId) {
+      syncedSessionIds.add(explicitSessionId)
+    }
+    const sessionKey = explicitSessionId || baseDateStr.slice(0, 10)
     const setNumber = typeof p.Satz_Nr?.number === "number" ? p.Satz_Nr.number : 1
     const weightKg = typeof p.Gewicht_kg?.number === "number" ? p.Gewicht_kg.number : 0
     const value = typeof p.Wert?.number === "number" ? p.Wert.number : 0
     const cleanPainFree = p.Sauber_Schmerzfrei?.checkbox !== false
     const note = readText(p.Notiz)
 
-    let list = sessionsByExercise.get(relId)
-    if (!list) {
-      list = []
-      sessionsByExercise.set(relId, list)
+    pushSetToBucket(relId, sessionKey, ts, dateFmt.format(dt), {
+      setNumber,
+      weightKg,
+      value,
+      cleanPainFree,
+      note,
+    })
+  }
+
+  // Also include any finished offline workouts still waiting in local outbox
+  for (const pending of getOutbox()) {
+    if (!pending || syncedSessionIds.has(pending.sessionId)) continue
+    const dt = new Date(pending.finishedAtIso)
+    const ts = Number.isNaN(dt.getTime()) ? Date.now() : dt.getTime()
+    const dLabel = Number.isNaN(dt.getTime()) ? "Offline" : dateFmt.format(dt)
+    for (const entry of pending.entries || []) {
+      pushSetToBucket(entry.exerciseId, pending.sessionId, ts, dLabel, {
+        setNumber: entry.setNumber,
+        weightKg: entry.weightKg,
+        value: entry.value,
+        cleanPainFree: entry.cleanPainFree,
+        note: entry.note,
+      })
     }
-    let bucket = list.find((b) => b.sessionKey === sessionKey)
-    if (!bucket) {
-      bucket = {
-        sessionKey,
-        ts,
-        dateLabel: dateFmt.format(dt),
-        sets: [],
-      }
-      list.push(bucket)
-    }
-    bucket.sets.push({ setNumber, weightKg, value, cleanPainFree, note })
   }
 
   const historyByExercise: Record<string, PreviousSessionSummary> = {}
