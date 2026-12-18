@@ -34,6 +34,65 @@ function berlinDateKey(date: Date): number {
   return Date.UTC(+parts.year, +parts.month - 1, +parts.day)
 }
 
+function isoDateFromUtc(dayUtc: number): string {
+  return new Date(dayUtc).toISOString().slice(0, 10)
+}
+
+/**
+ * Resolves the effective calendar day (`Date.UTC(y, m, d)` in `Europe/Berlin`), sort timestamp,
+ * and `DD.MM.` display label for any Notion row (`Datum` takes priority; `created_time` only when `Datum` is empty).
+ */
+export function resolveEntryDate(r: any): {
+  dayUtc: number
+  sortTs: number
+  dateLabel: string
+  isoDay: string
+} | null {
+  const createdTs = r?.created_time ? new Date(r.created_time).getTime() : NaN
+  const rawDatum =
+    typeof r?.properties?.Datum?.date?.start === "string"
+      ? r.properties.Datum.date.start.trim()
+      : ""
+
+  if (rawDatum) {
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawDatum)
+    if (dateOnly) {
+      const dayUtc = Date.UTC(+dateOnly[1], +dateOnly[2] - 1, +dateOnly[3])
+      const sameCreatedDay =
+        Number.isFinite(createdTs) && berlinDateKey(new Date(createdTs)) === dayUtc
+      return {
+        dayUtc,
+        sortTs: sameCreatedDay ? createdTs : dayUtc + 12 * 3600 * 1000,
+        dateLabel: `${dateOnly[3]}.${dateOnly[2]}.`,
+        isoDay: rawDatum,
+      }
+    }
+    const parsedDatum = new Date(rawDatum)
+    if (!Number.isNaN(parsedDatum.getTime())) {
+      const dayUtc = berlinDateKey(parsedDatum)
+      return {
+        dayUtc,
+        sortTs: parsedDatum.getTime(),
+        dateLabel: dateFmt.format(parsedDatum),
+        isoDay: isoDateFromUtc(dayUtc),
+      }
+    }
+  }
+
+  if (Number.isFinite(createdTs)) {
+    const createdDt = new Date(createdTs)
+    const dayUtc = berlinDateKey(createdDt)
+    return {
+      dayUtc,
+      sortTs: createdTs,
+      dateLabel: dateFmt.format(createdDt),
+      isoDay: isoDateFromUtc(dayUtc),
+    }
+  }
+
+  return null
+}
+
 export function shortUnitLabel(unit: string): string {
   return unit.replace(/\s*\([^)]*\)\s*$/g, "").trim() || unit
 }
@@ -42,13 +101,6 @@ const dateFmt = new Intl.DateTimeFormat("de-DE", {
   timeZone: ZONE,
   day: "2-digit",
   month: "2-digit",
-})
-
-const isoDayFmt = new Intl.DateTimeFormat("en-CA", {
-  timeZone: ZONE,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
 })
 
 export interface GymDbConfig {
@@ -686,8 +738,8 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
       const exId = resolveLogRowExerciseId(r)
       if (!exId) continue
       const p = r.properties || {}
-      const dateStr: string = p.Datum?.date?.start || r.created_time || ""
-      const sessionKey = readText(p.Session_ID) || dateStr.slice(0, 10)
+      const resolved = resolveEntryDate(r)
+      const sessionKey = readText(p.Session_ID) || resolved?.isoDay || ""
       if (!sessionKey) continue
       let set = seenSessionsPerExercise.get(exId)
       if (!set) {
@@ -778,26 +830,14 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
 
   for (const r of logRows) {
     if (r.archived || r.in_trash) continue
+    const resolved = resolveEntryDate(r)
+    if (!resolved) continue
     const p = r.properties || {}
     const relId = resolveLogRowExerciseId(r)
-    const rawDatum: string | undefined = p.Datum?.date?.start
-    const createdStr: string = r.created_time
-    const baseDateStr = rawDatum || createdStr
-    let dt = new Date(baseDateStr)
-    if (Number.isNaN(dt.getTime())) {
-      dt = new Date(createdStr)
-    }
-    // If Datum was edited to a date-only string ("YYYY-MM-DD"), preserve exact time if created that same day
-    if (rawDatum && rawDatum.length === 10 && createdStr) {
-      const createdDt = new Date(createdStr)
-      if (!Number.isNaN(createdDt.getTime()) && berlinDateKey(createdDt) === berlinDateKey(dt)) {
-        dt = createdDt
-      }
-    }
-    const ts = dt.getTime()
+    const ts = resolved.sortTs
 
     // Track which workout unit was completed on each day of the current week (Mo..So)
-    const dayIdx = Math.round((berlinDateKey(dt) - weekStartUtc) / DAY_MS)
+    const dayIdx = Math.round((resolved.dayUtc - weekStartUtc) / DAY_MS)
     if (dayIdx >= 0 && dayIdx < 7) {
       const entryTitle = readText(p.Eintrag)
       const rawUnit = entryTitle.includes(" · ")
@@ -816,14 +856,14 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
     if (explicitSessionId) {
       syncedSessionIds.add(explicitSessionId)
     }
-    const sessionKey = explicitSessionId || baseDateStr.slice(0, 10)
+    const sessionKey = explicitSessionId || resolved.isoDay
     const setNumber = typeof p.Satz_Nr?.number === "number" ? p.Satz_Nr.number : 1
     const weightKg = typeof p.Gewicht_kg?.number === "number" ? p.Gewicht_kg.number : 0
     const value = typeof p.Wert?.number === "number" ? p.Wert.number : 0
     const cleanPainFree = p.Sauber_Schmerzfrei?.checkbox !== false
     const note = readText(p.Notiz)
 
-    pushSetToBucket(relId, sessionKey, ts, dateFmt.format(dt), {
+    pushSetToBucket(relId, sessionKey, ts, resolved.dateLabel, {
       setNumber,
       weightKg,
       value,
@@ -901,22 +941,74 @@ export async function fetchGymPlanAndHistory(token: string, cfg: GymDbConfig): P
   return result
 }
 
-async function autoMarkGymHabitDone(token: string): Promise<void> {
+function buildHabitLogDayFilter(targetDayUtc: number): Record<string, any> {
+  const minDateStr = isoDateFromUtc(targetDayUtc - DAY_MS)
+  const maxDateStr = isoDateFromUtc(targetDayUtc + DAY_MS)
+  const minCreatedIso = new Date(targetDayUtc - DAY_MS).toISOString()
+  const maxCreatedIso = new Date(targetDayUtc + 2 * DAY_MS).toISOString()
+
+  return {
+    or: [
+      {
+        and: [
+          { property: "Datum", date: { on_or_after: minDateStr } },
+          { property: "Datum", date: { on_or_before: maxDateStr } },
+        ],
+      },
+      {
+        and: [
+          { property: "Datum", date: { is_empty: true } },
+          { timestamp: "created_time", created_time: { on_or_after: minCreatedIso } },
+          { timestamp: "created_time", created_time: { before: maxCreatedIso } },
+        ],
+      },
+    ],
+  }
+}
+
+async function queryHabitLogsForDay(token: string, targetDayUtc: number): Promise<any[]> {
   try {
-    const todayPrefix = isoDayFmt.format(new Date())
-    const [habitRows, todayLogs] = await Promise.all([
-      queryAll(token, HABITS_DATA_SOURCE_ID, {}, 1),
-      queryAll(
-        token,
-        HABIT_LOG_DATA_SOURCE_ID,
-        {
-          filter: {
-            timestamp: "created_time",
-            created_time: { on_or_after: `${todayPrefix}T00:00:00.000Z` },
-          },
+    return await queryAll(
+      token,
+      HABIT_LOG_DATA_SOURCE_ID,
+      { filter: buildHabitLogDayFilter(targetDayUtc) },
+      2
+    )
+  } catch {
+    return await queryAll(
+      token,
+      HABIT_LOG_DATA_SOURCE_ID,
+      {
+        filter: {
+          and: [
+            {
+              timestamp: "created_time",
+              created_time: { on_or_after: new Date(targetDayUtc - DAY_MS).toISOString() },
+            },
+            {
+              timestamp: "created_time",
+              created_time: { before: new Date(targetDayUtc + 2 * DAY_MS).toISOString() },
+            },
+          ],
         },
-        1
-      ),
+      },
+      2
+    )
+  }
+}
+
+async function autoMarkGymHabitDone(token: string, finishedAtIso?: string): Promise<void> {
+  try {
+    const nowDayUtc = berlinDateKey(new Date())
+    const parsedFinish = finishedAtIso ? new Date(finishedAtIso) : null
+    const targetDayUtc =
+      parsedFinish && !Number.isNaN(parsedFinish.getTime())
+        ? berlinDateKey(parsedFinish)
+        : nowDayUtc
+
+    const [habitRows, candidateLogs] = await Promise.all([
+      queryAll(token, HABITS_DATA_SOURCE_ID, {}, 1),
+      queryHabitLogsForDay(token, targetDayUtc),
     ])
 
     const gymRow = habitRows.find((r) => {
@@ -925,20 +1017,40 @@ async function autoMarkGymHabitDone(token: string): Promise<void> {
     })
     if (!gymRow) return
 
-    const alreadyLogged = todayLogs.some((r) =>
-      !r.archived &&
-      !r.in_trash &&
-      Array.isArray(r.properties?.Gewohnheit?.relation) &&
-      r.properties.Gewohnheit.relation.some((rel: any) => rel.id === gymRow.id)
-    )
+    const alreadyLogged = candidateLogs.some((r) => {
+      if (r.archived || r.in_trash) return false
+      const resolved = resolveEntryDate(r)
+      if (!resolved || resolved.dayUtc !== targetDayUtc) return false
+      return (
+        Array.isArray(r.properties?.Gewohnheit?.relation) &&
+        r.properties.Gewohnheit.relation.some((rel: any) => rel.id === gymRow.id)
+      )
+    })
     if (alreadyLogged) return
+
+    const baseProps: Record<string, any> = {
+      Eintrag: { title: [{ text: { content: "Erledigt" } }] },
+      Gewohnheit: { relation: [{ id: gymRow.id }] },
+    }
+
+    if (targetDayUtc !== nowDayUtc) {
+      try {
+        await notionReq(token, "/pages", "POST", {
+          parent: { type: "data_source_id", data_source_id: HABIT_LOG_DATA_SOURCE_ID },
+          properties: {
+            ...baseProps,
+            Datum: { date: { start: isoDateFromUtc(targetDayUtc) } },
+          },
+        })
+        return
+      } catch {
+        // Fallback if Datum write is rejected for any reason
+      }
+    }
 
     await notionReq(token, "/pages", "POST", {
       parent: { type: "data_source_id", data_source_id: HABIT_LOG_DATA_SOURCE_ID },
-      properties: {
-        Eintrag: { title: [{ text: { content: "Erledigt" } }] },
-        Gewohnheit: { relation: [{ id: gymRow.id }] },
-      },
+      properties: baseProps,
     })
   } catch {
     // Non-fatal: workout sets are already saved
@@ -976,7 +1088,7 @@ export async function uploadWorkoutSession(
     )
   }
 
-  await autoMarkGymHabitDone(token)
+  await autoMarkGymHabitDone(token, upload.finishedAtIso)
 }
 
 export async function flushPendingOutbox(
